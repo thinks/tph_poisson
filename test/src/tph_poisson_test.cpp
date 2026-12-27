@@ -452,6 +452,273 @@ static void TestDestroy()
   REQUIRE(tph_poisson_get_samples(&sampling) == nullptr);
 }
 
+// Reference implementation matching the unoptimized linear-index grid search,
+// used to verify sample-for-sample identity across 1D/2D/3D/4D, tiny bounds,
+// and multiple seeds.
+static std::vector<Real> ReferencePoissonCreate(const std::vector<Real> &bounds_min,
+  const std::vector<Real> &bounds_max,
+  const Real radius,
+  const uint32_t max_sample_attempts,
+  const uint64_t seed)
+{
+  const int32_t ndims = static_cast<int32_t>(bounds_min.size());
+  const size_t udims = bounds_min.size();
+
+  auto splitmix64 = [](uint64_t &state) -> uint64_t {
+    uint64_t r = (state += UINT64_C(0x9E3779B97F4A7C15));
+    r = (r ^ (r >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
+    r = (r ^ (r >> 27U)) * UINT64_C(0x94D049BB133111EB);
+    return r ^ (r >> 31U);
+  };
+
+  uint64_t sm = seed;
+  std::array<uint64_t, 4> prng = {
+    splitmix64(sm), splitmix64(sm), splitmix64(sm), splitmix64(sm)
+  };
+  auto next_u64 = [&prng]() -> uint64_t {
+    const uint64_t result = prng[0] + prng[3];
+    const uint64_t t = prng[1] << 17U;
+    prng[2] ^= prng[0];
+    prng[3] ^= prng[1];
+    prng[1] ^= prng[2];
+    prng[0] ^= prng[3];
+    prng[2] ^= t;
+    prng[3] = (prng[3] << 45U) | (prng[3] >> 49U);
+    return result;
+  };
+  auto to_double = [](const uint64_t x) -> double {
+    return static_cast<double>(x >> 11U) * 0x1.0p-53;
+  };
+
+  const Real grid_dx =
+    (static_cast<Real>(0.999) * radius) / TPH_POISSON_SQRT(static_cast<Real>(ndims));
+  const Real grid_dx_rcp = static_cast<Real>(1) / grid_dx;
+  const Real r_sqr = radius * radius;
+
+  std::vector<ptrdiff_t> grid_size(udims, 0);
+  std::vector<ptrdiff_t> grid_stride(udims, 1);
+  ptrdiff_t grid_linear_size = 1;
+  for (size_t i = 0; i < udims; ++i) {
+    grid_size[i] = static_cast<ptrdiff_t>(
+      TPH_POISSON_CEIL((bounds_max[i] - bounds_min[i]) * grid_dx_rcp));
+    grid_linear_size *= grid_size[i];
+    if (i > 0) { grid_stride[i] = grid_stride[i - 1] * grid_size[i - 1]; }
+  }
+
+  std::vector<uint32_t> grid_cells(static_cast<size_t>(grid_linear_size), UINT32_C(0xFFFFFFFF));
+  std::vector<Real> samples;
+  std::vector<ptrdiff_t> active_indices;
+
+  auto add_sample = [&](const std::vector<Real> &s) {
+    const ptrdiff_t idx = static_cast<ptrdiff_t>(samples.size() / udims);
+    for (size_t i = 0; i < udims; ++i) { samples.push_back(s[i]); }
+    active_indices.push_back(idx);
+    ptrdiff_t k = 0;
+    for (size_t i = 0; i < udims; ++i) {
+      const ptrdiff_t xi =
+        static_cast<ptrdiff_t>(TPH_POISSON_FLOOR((s[i] - bounds_min[i]) * grid_dx_rcp));
+      k += xi * grid_stride[i];
+    }
+    grid_cells[static_cast<size_t>(k)] = static_cast<uint32_t>(idx);
+  };
+
+  std::vector<Real> candidate(udims, static_cast<Real>(0));
+  for (size_t i = 0; i < udims; ++i) {
+    Real v = bounds_min[i]
+             + static_cast<Real>(to_double(next_u64())) * (bounds_max[i] - bounds_min[i]);
+    if (v < bounds_min[i]) {
+      v = bounds_min[i];
+    } else if (bounds_max[i] < v) {
+      v = bounds_max[i];
+    }
+    candidate[i] = v;
+  }
+  add_sample(candidate);
+
+  std::vector<ptrdiff_t> min_idx(udims, 0);
+  std::vector<ptrdiff_t> max_idx(udims, 0);
+  std::vector<ptrdiff_t> grid_idx(udims, 0);
+
+  while (!active_indices.empty()) {
+    const size_t rand_idx = static_cast<size_t>(next_u64() % static_cast<uint64_t>(active_indices.size()));
+    const ptrdiff_t active_sample_idx = active_indices[rand_idx];
+    uint32_t attempt = 0;
+    while (attempt < max_sample_attempts) {
+      for (;;) {
+        Real sqr_mag = 0;
+        for (size_t i = 0; i < udims; ++i) {
+          candidate[i] = static_cast<Real>(-2.0 + 4.0 * to_double(next_u64()));
+          sqr_mag += candidate[i] * candidate[i];
+        }
+        if ((static_cast<Real>(1) < sqr_mag) && (sqr_mag <= static_cast<Real>(4))) {
+          for (size_t i = 0; i < udims; ++i) {
+            candidate[i] =
+              samples[static_cast<size_t>(active_sample_idx) * udims + i] + radius * candidate[i];
+          }
+          break;
+        }
+      }
+
+      bool inside = true;
+      for (size_t i = 0; i < udims; ++i) {
+        inside = inside && (candidate[i] >= bounds_min[i]) && (candidate[i] <= bounds_max[i]);
+      }
+
+      if (inside) {
+        for (size_t i = 0; i < udims; ++i) {
+          const Real si = candidate[i] - bounds_min[i];
+          ptrdiff_t lo = static_cast<ptrdiff_t>(TPH_POISSON_FLOOR((si - radius) * grid_dx_rcp));
+          ptrdiff_t hi = static_cast<ptrdiff_t>(TPH_POISSON_FLOOR((si + radius) * grid_dx_rcp));
+          if (lo < 0) {
+            lo = 0;
+          } else if (lo >= grid_size[i]) {
+            lo = grid_size[i] - 1;
+          }
+          if (hi < 0) {
+            hi = 0;
+          } else if (hi >= grid_size[i]) {
+            hi = grid_size[i] - 1;
+          }
+          min_idx[i] = lo;
+          max_idx[i] = hi;
+        }
+
+        grid_idx = min_idx;
+        bool within = false;
+        size_t dim = 0;
+        do {
+          ptrdiff_t k = grid_idx[0];
+          for (size_t i = 1; i < udims; ++i) { k += grid_idx[i] * grid_stride[i]; }
+          const uint32_t cell = grid_cells[static_cast<size_t>(k)];
+          if (cell != UINT32_C(0xFFFFFFFF) && cell != static_cast<uint32_t>(active_sample_idx)) {
+            const Real *cs = &samples[static_cast<size_t>(cell) * udims];
+            Real d_sqr = (candidate[0] - cs[0]) * (candidate[0] - cs[0]);
+            for (size_t i = 1; i < udims; ++i) {
+              const Real di = candidate[i] - cs[i];
+              d_sqr += di * di;
+            }
+            if (d_sqr < r_sqr) {
+              within = true;
+              break;
+            }
+          }
+          for (dim = 0; dim < udims; ++dim) {
+            ++grid_idx[dim];
+            if (grid_idx[dim] <= max_idx[dim]) { break; }
+            grid_idx[dim] = min_idx[dim];
+          }
+        } while (dim != udims);
+
+        if (!within) {
+          add_sample(candidate);
+          break;
+        }
+      }
+      ++attempt;
+    }
+
+    if (attempt == max_sample_attempts) {
+      active_indices[rand_idx] = active_indices.back();
+      active_indices.pop_back();
+    }
+  }
+
+  return samples;
+}
+
+static void TestReferenceParity()
+{
+  const auto check_case = [](const std::vector<Real> &bounds_min,
+                            const std::vector<Real> &bounds_max,
+                            const Real radius,
+                            const uint32_t max_sample_attempts,
+                            const uint64_t seed) {
+    tph_poisson_args args = {};
+    args.bounds_min = bounds_min.data();
+    args.bounds_max = bounds_max.data();
+    args.radius = radius;
+    args.ndims = static_cast<int32_t>(bounds_min.size());
+    args.max_sample_attempts = max_sample_attempts;
+    args.seed = seed;
+
+    unique_poisson_ptr sampling = make_unique_poisson();
+    REQUIRE(TPH_POISSON_SUCCESS == tph_poisson_create(&args, /*alloc=*/nullptr, sampling.get()));
+    const Real *samples = tph_poisson_get_samples(sampling.get());
+    REQUIRE(samples != nullptr);
+
+    const std::vector<Real> ref =
+      ReferencePoissonCreate(bounds_min, bounds_max, radius, max_sample_attempts, seed);
+    const size_t total_coords = static_cast<size_t>(sampling->nsamples * sampling->ndims);
+    REQUIRE(sampling->ndims == args.ndims);
+    REQUIRE(total_coords == ref.size());
+    REQUIRE(std::memcmp(samples, ref.data(), total_coords * sizeof(Real)) == 0);
+  };
+
+  // 1D grids (normal and tiny 4-cell bounds).
+  check_case({ -10 }, { 10 }, static_cast<Real>(1.0), UINT32_C(30), UINT64_C(0));
+  check_case({ -10 }, { 10 }, static_cast<Real>(1.0), UINT32_C(30), UINT64_C(1981));
+  check_case({ 0 }, { static_cast<Real>(3.5) }, static_cast<Real>(1.0), UINT32_C(30), UINT64_C(7));
+
+  // 2D grids: normal, asymmetric, tiny/single-cell-axis bounds, multiple seeds.
+  for (const uint64_t seed : { UINT64_C(0), UINT64_C(42), UINT64_C(1337), UINT64_C(1981) }) {
+    check_case({ -15, -15 }, { 15, 15 }, static_cast<Real>(1.5), UINT32_C(30), seed);
+  }
+  check_case({ -3, 10 }, { 25, 14 }, static_cast<Real>(1.25), UINT32_C(25), UINT64_C(7));
+  check_case({ 0, 0 },
+    { static_cast<Real>(1.0), static_cast<Real>(1.0) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(1));
+  check_case({ 0, 0 },
+    { static_cast<Real>(2.8), static_cast<Real>(0.4) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(5));
+  check_case({ 0, 0 },
+    { static_cast<Real>(0.4), static_cast<Real>(2.8) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(9));
+
+  // 3D grids: normal, thin slab (single cell along axes), tiny 2x2x2, multiple seeds.
+  for (const uint64_t seed : { UINT64_C(0), UINT64_C(42), UINT64_C(1981) }) {
+    check_case({ -6, -6, -6 }, { 6, 6, 6 }, static_cast<Real>(1.5), UINT32_C(30), seed);
+  }
+  check_case({ 0, 0, 0 },
+    { 8, 8, static_cast<Real>(0.3) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(17));
+  check_case({ 0, 0, 0 },
+    { static_cast<Real>(2.4), static_cast<Real>(0.3), static_cast<Real>(0.3) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(11));
+  check_case({ 0, 0, 0 },
+    { static_cast<Real>(0.8), static_cast<Real>(0.8), static_cast<Real>(0.8) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(13));
+
+  // 4D grids: normal, thin axes (min == max on multiple dims), multiple seeds.
+  for (const uint64_t seed : { UINT64_C(0), UINT64_C(1981) }) {
+    check_case({ -3, -3, -3, -3 }, { 3, 3, 3, 3 }, static_cast<Real>(1.5), UINT32_C(30), seed);
+  }
+  check_case({ 0, 0, 0, 0 },
+    { 3, static_cast<Real>(0.3), 3, static_cast<Real>(0.3) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(23));
+  check_case({ 0, 0, 0, 0 },
+    { static_cast<Real>(2.0),
+      static_cast<Real>(0.3),
+      static_cast<Real>(0.3),
+      static_cast<Real>(0.3) },
+    static_cast<Real>(1.0),
+    UINT32_C(30),
+    UINT64_C(29));
+}
+
 int main(int /*argc*/, char * /*argv*/[])
 {
   std::printf("TestInvalidArgs...\n");
@@ -471,6 +738,9 @@ int main(int /*argc*/, char * /*argv*/[])
 
   std::printf("TestDestroy...\n");
   TestDestroy();
+
+  std::printf("TestReferenceParity...\n");
+  TestReferenceParity();
 
   return EXIT_SUCCESS;
 }
