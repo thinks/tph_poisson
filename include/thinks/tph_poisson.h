@@ -172,6 +172,14 @@ extern const tph_poisson_real *tph_poisson_get_samples(const tph_poisson_samplin
 #define TPH_POISSON_INLINE inline
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TPH_POISSON_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define TPH_POISSON_NOINLINE __declspec(noinline)
+#else
+#define TPH_POISSON_NOINLINE
+#endif
+
 #ifndef TPH_POISSON_ASSERT
 #include <assert.h>
 #define TPH_POISSON_ASSERT(_X_) assert((_X_))
@@ -895,6 +903,19 @@ static void tph_poisson_rand_annulus_sample(tph_poisson_context *ctx,
 }
 
 /**
+ * @brief Floor and clamp a floating-point grid coordinate into [0, grid_size - 1].
+ * For value <= 0 the clamped floor is 0; for positive finite values in range,
+ * truncation toward zero equals floor.
+ */
+static TPH_POISSON_INLINE ptrdiff_t tph_poisson_clamped_floor_index(const tph_poisson_real value,
+  const ptrdiff_t grid_size)
+{
+  if (value <= (tph_poisson_real)0) { return 0; }
+  const ptrdiff_t idx = (ptrdiff_t)value;
+  return idx >= grid_size ? grid_size - 1 : idx;
+}
+
+/**
  * @brief Computes the grid index range in which the provided sample position needs to check for
  * other samples that are possible closer than the radius (given in context).
  * @param ctx            Context.
@@ -902,33 +923,325 @@ static void tph_poisson_rand_annulus_sample(tph_poisson_context *ctx,
  * @param min_grid_index Minimum grid index.
  * @param max_grid_index Maximum grid index.
  */
-static void tph_poisson_grid_index_bounds(tph_poisson_context *ctx,
+static TPH_POISSON_INLINE void tph_poisson_grid_index_bounds(const tph_poisson_context *ctx,
   const tph_poisson_real *sample,
   ptrdiff_t *min_grid_index,
   ptrdiff_t *max_grid_index)
 {
-#ifdef TPH_POISSON_GRID_CLAMP
-#error "TPH_POISSON_GRID_CLAMP already defined!"
-#endif
-  /* clang-format off */
-#define TPH_POISSON_GRID_CLAMP(grid_index, grid_size) \
-  if ((grid_index) < 0) {                             \
-    (grid_index) = 0;                                 \
-  } else if ((grid_index) >= (grid_size)) {           \
-    (grid_index) = (grid_size) - 1;                   \
+  const tph_poisson_real *const bounds_min = ctx->bounds_min;
+  const ptrdiff_t *const grid_size = ctx->grid_size;
+  const tph_poisson_real radius = ctx->radius;
+  const tph_poisson_real grid_dx_rcp = ctx->grid_dx_rcp;
+  const int32_t ndims = ctx->ndims;
+  for (int32_t i = 0; i < ndims; ++i) {
+    TPH_POISSON_ASSERT(grid_size[i] > 0);
+    const tph_poisson_real si = sample[i] - bounds_min[i];
+    min_grid_index[i] = tph_poisson_clamped_floor_index((si - radius) * grid_dx_rcp, grid_size[i]);
+    max_grid_index[i] = tph_poisson_clamped_floor_index((si + radius) * grid_dx_rcp, grid_size[i]);
   }
-  /* clang-format on */
+}
 
-  tph_poisson_real si = 0;
-  for (int32_t i = 0; i < ctx->ndims; ++i) {
-    TPH_POISSON_ASSERT(ctx->grid_size[i] > 0);
-    si = sample[i] - ctx->bounds_min[i];
-    min_grid_index[i] = (ptrdiff_t)TPH_POISSON_FLOOR((si - ctx->radius) * ctx->grid_dx_rcp);
-    max_grid_index[i] = (ptrdiff_t)TPH_POISSON_FLOOR((si + ctx->radius) * ctx->grid_dx_rcp);
-    TPH_POISSON_GRID_CLAMP(min_grid_index[i], ctx->grid_size[i]);
-    TPH_POISSON_GRID_CLAMP(max_grid_index[i], ctx->grid_size[i]);
+static TPH_POISSON_INLINE bool tph_poisson_existing_sample_within_radius_2d(
+  const uint32_t *const grid_cells,
+  const tph_poisson_real *const samples_data,
+  const ptrdiff_t stride1,
+  const tph_poisson_real sx,
+  const tph_poisson_real sy,
+  const tph_poisson_real r_sqr,
+  const uint32_t active_idx,
+  const ptrdiff_t min0,
+  const ptrdiff_t max0,
+  const ptrdiff_t min1,
+  const ptrdiff_t max1)
+{
+  const ptrdiff_t mid1 = min1 + (max1 - min1) / 2;
+  const ptrdiff_t span1_stride = (max1 - min1) * stride1;
+  ptrdiff_t y = mid1;
+  ptrdiff_t row_offset = mid1 * stride1;
+  do {
+    const uint32_t *const row = grid_cells + row_offset;
+    for (ptrdiff_t x = min0; x <= max0; ++x) {
+      const uint32_t cell = row[x];
+      if (cell != 0xFFFFFFFFU && cell != active_idx) {
+        const tph_poisson_real *const cell_sample = samples_data + (ptrdiff_t)cell * 2;
+        const tph_poisson_real d0 = sx - cell_sample[0];
+        const tph_poisson_real d1 = sy - cell_sample[1];
+        tph_poisson_real d_sqr = d0 * d0;
+        d_sqr += d1 * d1;
+        if (d_sqr < r_sqr) { return true; }
+      }
+    }
+    if (y < max1) {
+      ++y;
+      row_offset += stride1;
+    } else {
+      y = min1;
+      row_offset -= span1_stride;
+    }
+  } while (y != mid1);
+  return false;
+}
+
+static TPH_POISSON_INLINE bool tph_poisson_check_slice_3d(const uint32_t *const slice,
+  const tph_poisson_real *const samples_data,
+  const ptrdiff_t stride1,
+  const tph_poisson_real sx,
+  const tph_poisson_real sy,
+  const tph_poisson_real sz,
+  const tph_poisson_real r_sqr,
+  const uint32_t active_idx,
+  const ptrdiff_t min0,
+  const ptrdiff_t max0,
+  const ptrdiff_t min1,
+  const ptrdiff_t max1,
+  const ptrdiff_t mid1)
+{
+  ptrdiff_t row_offset = mid1 * stride1;
+  for (ptrdiff_t y = mid1; y <= max1; ++y, row_offset += stride1) {
+    const uint32_t *const row = slice + row_offset;
+    for (ptrdiff_t x = min0; x <= max0; ++x) {
+      const uint32_t cell = row[x];
+      if (cell != 0xFFFFFFFFU && cell != active_idx) {
+        const tph_poisson_real *const cell_sample = samples_data + (ptrdiff_t)cell * 3;
+        const tph_poisson_real d0 = sx - cell_sample[0];
+        const tph_poisson_real d1 = sy - cell_sample[1];
+        const tph_poisson_real d2 = sz - cell_sample[2];
+        tph_poisson_real d_sqr = d0 * d0;
+        d_sqr += d1 * d1;
+        d_sqr += d2 * d2;
+        if (d_sqr < r_sqr) { return true; }
+      }
+    }
   }
-#undef TPH_POISSON_GRID_CLAMP
+  row_offset = (mid1 - 1) * stride1;
+  for (ptrdiff_t y = mid1 - 1; y >= min1; --y, row_offset -= stride1) {
+    const uint32_t *const row = slice + row_offset;
+    for (ptrdiff_t x = min0; x <= max0; ++x) {
+      const uint32_t cell = row[x];
+      if (cell != 0xFFFFFFFFU && cell != active_idx) {
+        const tph_poisson_real *const cell_sample = samples_data + (ptrdiff_t)cell * 3;
+        const tph_poisson_real d0 = sx - cell_sample[0];
+        const tph_poisson_real d1 = sy - cell_sample[1];
+        const tph_poisson_real d2 = sz - cell_sample[2];
+        tph_poisson_real d_sqr = d0 * d0;
+        d_sqr += d1 * d1;
+        d_sqr += d2 * d2;
+        if (d_sqr < r_sqr) { return true; }
+      }
+    }
+  }
+  return false;
+}
+
+static TPH_POISSON_INLINE bool tph_poisson_existing_sample_within_radius_3d(
+  const uint32_t *const grid_cells,
+  const tph_poisson_real *const samples_data,
+  const ptrdiff_t stride1,
+  const ptrdiff_t stride2,
+  const tph_poisson_real sx,
+  const tph_poisson_real sy,
+  const tph_poisson_real sz,
+  const tph_poisson_real r_sqr,
+  const uint32_t active_idx,
+  const ptrdiff_t min0,
+  const ptrdiff_t max0,
+  const ptrdiff_t min1,
+  const ptrdiff_t max1,
+  const ptrdiff_t min2,
+  const ptrdiff_t max2)
+{
+  const ptrdiff_t mid1 = min1 + (max1 - min1) / 2;
+  const ptrdiff_t mid2 = min2 + (max2 - min2) / 2;
+  ptrdiff_t z_offset = mid2 * stride2;
+  for (ptrdiff_t z = mid2; z <= max2; ++z, z_offset += stride2) {
+    if (tph_poisson_check_slice_3d(grid_cells + z_offset,
+          samples_data,
+          stride1,
+          sx,
+          sy,
+          sz,
+          r_sqr,
+          active_idx,
+          min0,
+          max0,
+          min1,
+          max1,
+          mid1)) {
+      return true;
+    }
+  }
+  z_offset = (mid2 - 1) * stride2;
+  for (ptrdiff_t z = mid2 - 1; z >= min2; --z, z_offset -= stride2) {
+    if (tph_poisson_check_slice_3d(grid_cells + z_offset,
+          samples_data,
+          stride1,
+          sx,
+          sy,
+          sz,
+          r_sqr,
+          active_idx,
+          min0,
+          max0,
+          min1,
+          max1,
+          mid1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static TPH_POISSON_NOINLINE bool tph_poisson_spawn_sample_2d(tph_poisson_context *ctx,
+  const tph_poisson_real *const samples_data,
+  const ptrdiff_t active_sample_index,
+  tph_poisson_real *const out_sample)
+{
+  const tph_poisson_real bmin0 = ctx->bounds_min[0];
+  const tph_poisson_real bmin1 = ctx->bounds_min[1];
+  const tph_poisson_real bmax0 = ctx->bounds_max[0];
+  const tph_poisson_real bmax1 = ctx->bounds_max[1];
+  const ptrdiff_t gsize0 = ctx->grid_size[0];
+  const ptrdiff_t gsize1 = ctx->grid_size[1];
+  const ptrdiff_t stride1 = ctx->grid_stride[1];
+  const uint32_t *const grid_cells = ctx->grid_cells;
+  const tph_poisson_real radius = ctx->radius;
+  const tph_poisson_real r_sqr = radius * radius;
+  const tph_poisson_real grid_dx_rcp = ctx->grid_dx_rcp;
+  const uint32_t max_attempts = ctx->max_sample_attempts;
+  const uint32_t active_idx = (uint32_t)active_sample_index;
+  const tph_poisson_real *const center = samples_data + active_sample_index * 2;
+  const tph_poisson_real cx = center[0];
+  const tph_poisson_real cy = center[1];
+  tph_poisson_xoshiro256p_state prng = ctx->prng_state;
+
+  for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+    tph_poisson_real s0 = 0;
+    tph_poisson_real s1 = 0;
+    for (;;) {
+      /* clang-format off */
+      s0 = (tph_poisson_real)(-2 + 4 * tph_poisson_to_double(
+          tph_poisson_xoshiro256p_next(&prng)));
+      s1 = (tph_poisson_real)(-2 + 4 * tph_poisson_to_double(
+          tph_poisson_xoshiro256p_next(&prng)));
+      /* clang-format on */
+      tph_poisson_real sqr_mag = s0 * s0;
+      sqr_mag += s1 * s1;
+      if (((int)((tph_poisson_real)1 < sqr_mag) & (int)(sqr_mag <= (tph_poisson_real)4)) == 1) {
+        break;
+      }
+    }
+
+    const tph_poisson_real px = cx + radius * s0;
+    const tph_poisson_real py = cy + radius * s1;
+    if (px >= bmin0 && px <= bmax0 && py >= bmin1 && py <= bmax1) {
+      const tph_poisson_real dx0 = px - bmin0;
+      const tph_poisson_real dx1 = py - bmin1;
+      const ptrdiff_t min0 = tph_poisson_clamped_floor_index((dx0 - radius) * grid_dx_rcp, gsize0);
+      const ptrdiff_t max0 = tph_poisson_clamped_floor_index((dx0 + radius) * grid_dx_rcp, gsize0);
+      const ptrdiff_t min1 = tph_poisson_clamped_floor_index((dx1 - radius) * grid_dx_rcp, gsize1);
+      const ptrdiff_t max1 = tph_poisson_clamped_floor_index((dx1 + radius) * grid_dx_rcp, gsize1);
+      if (!tph_poisson_existing_sample_within_radius_2d(
+            grid_cells, samples_data, stride1, px, py, r_sqr, active_idx, min0, max0, min1, max1)) {
+        ctx->prng_state = prng;
+        out_sample[0] = px;
+        out_sample[1] = py;
+        return true;
+      }
+    }
+  }
+
+  ctx->prng_state = prng;
+  return false;
+}
+
+static TPH_POISSON_NOINLINE bool tph_poisson_spawn_sample_3d(tph_poisson_context *ctx,
+  const tph_poisson_real *const samples_data,
+  const ptrdiff_t active_sample_index,
+  tph_poisson_real *const out_sample)
+{
+  const tph_poisson_real bmin0 = ctx->bounds_min[0];
+  const tph_poisson_real bmin1 = ctx->bounds_min[1];
+  const tph_poisson_real bmin2 = ctx->bounds_min[2];
+  const tph_poisson_real bmax0 = ctx->bounds_max[0];
+  const tph_poisson_real bmax1 = ctx->bounds_max[1];
+  const tph_poisson_real bmax2 = ctx->bounds_max[2];
+  const ptrdiff_t gsize0 = ctx->grid_size[0];
+  const ptrdiff_t gsize1 = ctx->grid_size[1];
+  const ptrdiff_t gsize2 = ctx->grid_size[2];
+  const ptrdiff_t stride1 = ctx->grid_stride[1];
+  const ptrdiff_t stride2 = ctx->grid_stride[2];
+  const uint32_t *const grid_cells = ctx->grid_cells;
+  const tph_poisson_real radius = ctx->radius;
+  const tph_poisson_real r_sqr = radius * radius;
+  const tph_poisson_real grid_dx_rcp = ctx->grid_dx_rcp;
+  const uint32_t max_attempts = ctx->max_sample_attempts;
+  const uint32_t active_idx = (uint32_t)active_sample_index;
+  const tph_poisson_real *const center = samples_data + active_sample_index * 3;
+  const tph_poisson_real cx = center[0];
+  const tph_poisson_real cy = center[1];
+  const tph_poisson_real cz = center[2];
+  tph_poisson_xoshiro256p_state prng = ctx->prng_state;
+
+  for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+    tph_poisson_real s0 = 0;
+    tph_poisson_real s1 = 0;
+    tph_poisson_real s2 = 0;
+    for (;;) {
+      /* clang-format off */
+      s0 = (tph_poisson_real)(-2 + 4 * tph_poisson_to_double(
+          tph_poisson_xoshiro256p_next(&prng)));
+      s1 = (tph_poisson_real)(-2 + 4 * tph_poisson_to_double(
+          tph_poisson_xoshiro256p_next(&prng)));
+      s2 = (tph_poisson_real)(-2 + 4 * tph_poisson_to_double(
+          tph_poisson_xoshiro256p_next(&prng)));
+      /* clang-format on */
+      tph_poisson_real sqr_mag = s0 * s0;
+      sqr_mag += s1 * s1;
+      sqr_mag += s2 * s2;
+      if (((int)((tph_poisson_real)1 < sqr_mag) & (int)(sqr_mag <= (tph_poisson_real)4)) == 1) {
+        break;
+      }
+    }
+
+    const tph_poisson_real px = cx + radius * s0;
+    const tph_poisson_real py = cy + radius * s1;
+    const tph_poisson_real pz = cz + radius * s2;
+    if (px >= bmin0 && px <= bmax0 && py >= bmin1 && py <= bmax1 && pz >= bmin2 && pz <= bmax2) {
+      const tph_poisson_real dx0 = px - bmin0;
+      const tph_poisson_real dx1 = py - bmin1;
+      const tph_poisson_real dx2 = pz - bmin2;
+      const ptrdiff_t min0 = tph_poisson_clamped_floor_index((dx0 - radius) * grid_dx_rcp, gsize0);
+      const ptrdiff_t max0 = tph_poisson_clamped_floor_index((dx0 + radius) * grid_dx_rcp, gsize0);
+      const ptrdiff_t min1 = tph_poisson_clamped_floor_index((dx1 - radius) * grid_dx_rcp, gsize1);
+      const ptrdiff_t max1 = tph_poisson_clamped_floor_index((dx1 + radius) * grid_dx_rcp, gsize1);
+      const ptrdiff_t min2 = tph_poisson_clamped_floor_index((dx2 - radius) * grid_dx_rcp, gsize2);
+      const ptrdiff_t max2 = tph_poisson_clamped_floor_index((dx2 + radius) * grid_dx_rcp, gsize2);
+      if (!tph_poisson_existing_sample_within_radius_3d(grid_cells,
+            samples_data,
+            stride1,
+            stride2,
+            px,
+            py,
+            pz,
+            r_sqr,
+            active_idx,
+            min0,
+            max0,
+            min1,
+            max1,
+            min2,
+            max2)) {
+        ctx->prng_state = prng;
+        out_sample[0] = px;
+        out_sample[1] = py;
+        out_sample[2] = pz;
+        return true;
+      }
+    }
+  }
+
+  ctx->prng_state = prng;
+  return false;
 }
 
 /**
@@ -940,7 +1253,7 @@ static void tph_poisson_grid_index_bounds(tph_poisson_context *ctx,
  * @param min_grid_index      Minimum grid index.
  * @param max_grid_index      Maximum grid index.
  */
-static bool tph_poisson_existing_sample_within_radius(tph_poisson_context *ctx,
+static TPH_POISSON_NOINLINE bool tph_poisson_existing_sample_within_radius(tph_poisson_context *ctx,
   const tph_poisson_vec *samples,
   const tph_poisson_real *sample,
   const ptrdiff_t active_sample_index,
@@ -948,54 +1261,62 @@ static bool tph_poisson_existing_sample_within_radius(tph_poisson_context *ctx,
   const ptrdiff_t *max_grid_index)
 {
   const tph_poisson_real r_sqr = ctx->radius * ctx->radius;
-  tph_poisson_real di = 0;
-  tph_poisson_real d_sqr = -1;
-  const tph_poisson_real *cell_sample = NULL;
-  int32_t i = -1;
-  ptrdiff_t k = -1;
-  bool test_cell = false;
+  const tph_poisson_real *const samples_data = (const tph_poisson_real *)samples->begin;
+  const uint32_t *const grid_cells = ctx->grid_cells;
+  const uint32_t active_idx = (uint32_t)active_sample_index;
   const int32_t ndims = ctx->ndims;
-  TPH_POISSON_MEMCPY(
-    ctx->grid_index, min_grid_index, (size_t)(ndims * (ptrdiff_t)sizeof(ptrdiff_t)));
+
+  /* Generic N-dimensional path: start at the neighborhood center along outer
+   * dimensions (1..ndims-1) and step cyclically across [min_grid_index, max_grid_index]
+   * with incremental linear row indexing and a hoisted inner x-loop (stride 1). */
+  const ptrdiff_t *const grid_stride = ctx->grid_stride;
+  ptrdiff_t *const grid_index = ctx->grid_index;
+  const ptrdiff_t min0 = min_grid_index[0];
+  const ptrdiff_t max0 = max_grid_index[0];
+  TPH_POISSON_ASSERT((0 <= min0) & (min0 <= max0) & (max0 < ctx->grid_size[0]));
+
+  ptrdiff_t k_row = 0;
+  for (int32_t i = 1; i < ndims; ++i) {
+    const ptrdiff_t mini = min_grid_index[i];
+    const ptrdiff_t maxi = max_grid_index[i];
+    TPH_POISSON_ASSERT((0 <= mini) & (mini <= maxi) & (maxi < ctx->grid_size[i]));
+    const ptrdiff_t midi = mini + (maxi - mini) / 2;
+    grid_index[i] = midi;
+    k_row += midi * grid_stride[i];
+  }
+
+  int32_t dim = 1;
   do {
-    /* Compute linear grid index. */
-    TPH_POISSON_ASSERT((0 <= ctx->grid_index[0]) & (ctx->grid_index[0] < ctx->grid_size[0]));
-    k = ctx->grid_index[0];
-    for (i = 1; i < ndims; ++i) {
-      /* Not checking for overflow! */
-      TPH_POISSON_ASSERT((0 <= ctx->grid_index[i]) & (ctx->grid_index[i] < ctx->grid_size[i]));
-      k += ctx->grid_index[i] * ctx->grid_stride[i];
-    }
-
-    test_cell = (ctx->grid_cells[k] != 0xFFFFFFFF);
-    test_cell &= (ctx->grid_cells[k] != (uint32_t)active_sample_index);
-    if (test_cell) {
-      /* Compute (squared) distance to the existing sample and then check if the existing sample is
-       * closer than (squared) radius to the provided sample. */
-      cell_sample =
-        (const tph_poisson_real *)samples->begin + (ptrdiff_t)ctx->grid_cells[k] * ndims;
-      di = sample[0] - cell_sample[0];
-      d_sqr = di * di;
-      for (i = 1; i < ndims; ++i) {
-        di = sample[i] - cell_sample[i];
-        d_sqr += di * di;
+    const uint32_t *const row = grid_cells + k_row;
+    for (ptrdiff_t x = min0; x <= max0; ++x) {
+      const uint32_t cell = row[x];
+      if (cell != 0xFFFFFFFFU && cell != active_idx) {
+        const tph_poisson_real *const cell_sample = samples_data + (ptrdiff_t)cell * ndims;
+        tph_poisson_real di = sample[0] - cell_sample[0];
+        tph_poisson_real d_sqr = di * di;
+        for (int32_t i = 1; i < ndims; ++i) {
+          di = sample[i] - cell_sample[i];
+          d_sqr += di * di;
+        }
+        if (d_sqr < r_sqr) { return true; }
       }
-      if (d_sqr < r_sqr) { return true; }
     }
 
-    /* Iterate over grid index range. Enumerate every grid index between min_grid_index and
-     * max_grid_index (inclusive) exactly once. Assumes that min_index is element-wise less than or
-     * equal to max_index. */
-    for (i = 0; i < ndims; ++i) {
-      TPH_POISSON_ASSERT(min_grid_index[i] <= max_grid_index[i]);
-      ctx->grid_index[i]++;
-      if (ctx->grid_index[i] <= max_grid_index[i]) { break; }
-      ctx->grid_index[i] = min_grid_index[i];
+    for (dim = 1; dim < ndims; ++dim) {
+      const ptrdiff_t mini = min_grid_index[dim];
+      const ptrdiff_t maxi = max_grid_index[dim];
+      const ptrdiff_t midi = mini + (maxi - mini) / 2;
+      ptrdiff_t next = grid_index[dim] + 1;
+      if (next > maxi) {
+        next = mini;
+        k_row -= (maxi - mini) * grid_stride[dim];
+      } else {
+        k_row += grid_stride[dim];
+      }
+      grid_index[dim] = next;
+      if (next != midi) { break; }
     }
-    /* If the above loop ran to completion, without triggering the break, the grid_index has been
-     * set to its original value (min_grid_index). Since this was the starting value for grid_index
-     * we exit the outer loop when this happens. */
-  } while (i != ndims);
+  } while (dim != ndims);
 
   /* No existing sample was found to be closer to the provided sample than the radius. */
   return false;
@@ -1085,46 +1406,56 @@ int tph_poisson_create(const tph_poisson_args *args,
   ptrdiff_t active_index_count = 1;
   ptrdiff_t rand_index = -1;
   ptrdiff_t active_sample_index = -1;
-  const tph_poisson_real *active_sample = NULL;
-  uint32_t attempt_count = 0;
   while (active_index_count > 0) {
     /* Randomly choose an active sample. A sample is considered active until failed attempts
      * have been made to generate a new sample within its annulus. */
     rand_index =
       (ptrdiff_t)(tph_poisson_xoshiro256p_next(&ctx.prng_state) % (uint64_t)active_index_count);
     active_sample_index = *((const ptrdiff_t *)ctx.active_indices.begin + rand_index);
-    active_sample =
-      (const tph_poisson_real *)internal->samples.begin + active_sample_index * ctx.ndims;
-    attempt_count = 0;
-    while (attempt_count < ctx.max_sample_attempts) {
-      /* Randomly create a candidate sample inside the active sample's annulus. */
-      tph_poisson_rand_annulus_sample(&ctx, active_sample, ctx.sample);
-      /* Check if candidate sample is within bounds. */
-      if (tph_poisson_inside(ctx.sample, ctx.bounds_min, ctx.bounds_max, ctx.ndims)) {
-        tph_poisson_grid_index_bounds(&ctx, ctx.sample, ctx.min_grid_index, ctx.max_grid_index);
-        if (!tph_poisson_existing_sample_within_radius(&ctx,
-              &internal->samples,
-              ctx.sample,
-              active_sample_index,
-              ctx.min_grid_index,
-              ctx.max_grid_index)) {
-          /* No existing samples where found to be too close to the
-           * candidate sample, no further attempts necessary. */
-          ret = tph_poisson_add_sample(&ctx, internal, ctx.sample);
-          if (ret != TPH_POISSON_SUCCESS) {
-            tph_poisson_context_destroy(&ctx, &internal->alloc);
-            tph_poisson_destroy(sampling);
-            return ret;
+
+    bool found = false;
+    if (ctx.ndims == 2) {
+      found = tph_poisson_spawn_sample_2d(
+        &ctx, (const tph_poisson_real *)internal->samples.begin, active_sample_index, ctx.sample);
+    } else if (ctx.ndims == 3) {
+      found = tph_poisson_spawn_sample_3d(
+        &ctx, (const tph_poisson_real *)internal->samples.begin, active_sample_index, ctx.sample);
+    } else {
+      const tph_poisson_real *const active_sample =
+        (const tph_poisson_real *)internal->samples.begin + active_sample_index * ctx.ndims;
+      uint32_t attempt_count = 0;
+      while (attempt_count < ctx.max_sample_attempts) {
+        /* Randomly create a candidate sample inside the active sample's annulus. */
+        tph_poisson_rand_annulus_sample(&ctx, active_sample, ctx.sample);
+        /* Check if candidate sample is within bounds. */
+        if (tph_poisson_inside(ctx.sample, ctx.bounds_min, ctx.bounds_max, ctx.ndims)) {
+          tph_poisson_grid_index_bounds(&ctx, ctx.sample, ctx.min_grid_index, ctx.max_grid_index);
+          if (!tph_poisson_existing_sample_within_radius(&ctx,
+                &internal->samples,
+                ctx.sample,
+                active_sample_index,
+                ctx.min_grid_index,
+                ctx.max_grid_index)) {
+            found = true;
+            break;
           }
-          break;
+          /* else: The candidate sample is too close to an existing sample. */
         }
-        /* else: The candidate sample is too close to an existing sample. */
+        /* else: The candidate sample is out-of-bounds. */
+        ++attempt_count;
       }
-      /* else: The candidate sample is out-of-bounds. */
-      ++attempt_count;
     }
 
-    if (attempt_count == args->max_sample_attempts) {
+    if (found) {
+      /* No existing samples were found to be too close to the
+       * candidate sample, add it to the sampling. */
+      ret = tph_poisson_add_sample(&ctx, internal, ctx.sample);
+      if (ret != TPH_POISSON_SUCCESS) {
+        tph_poisson_context_destroy(&ctx, &internal->alloc);
+        tph_poisson_destroy(sampling);
+        return ret;
+      }
+    } else {
       /* No valid sample was found on the disk of the active sample after
        * maximum number of attempts, remove it from the active list. */
       tph_poisson_vec_erase_swap(&ctx.active_indices,
@@ -1178,6 +1509,7 @@ const tph_poisson_real *tph_poisson_get_samples(const tph_poisson_sampling *samp
 
 /* Clean up internal macros. */
 #undef TPH_POISSON_INLINE
+#undef TPH_POISSON_NOINLINE
 #undef TPH_POISSON_ASSERT
 #undef TPH_POISSON_MEMCPY
 #undef TPH_POISSON_MEMSET
